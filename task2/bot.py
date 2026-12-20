@@ -11,6 +11,7 @@ The only memory kept between calls is a count of the positions already seen in t
 threefold repetition when the bot is better, and allowing it when the bot is worse. It is never
 used to look up moves.
 """
+import math
 import os
 import random
 import time
@@ -22,6 +23,10 @@ TIME_LIMIT = float(os.environ.get("BOT_TIME", "0.62"))   # seconds of thinking p
 MATE = 100000
 INF = 10 ** 7
 MAX_PLY = 48
+LMR = [[0] * 64 for _ in range(64)]
+for _d in range(1, 64):
+    for _i in range(1, 64):
+        LMR[_d][_i] = int(0.55 + math.log(_d) * math.log(_i) / 2.2)
 
 try:
     popcount = int.bit_count
@@ -163,6 +168,49 @@ def evaluate(board):
         elif not (f & bp): s -= 10
         if sq >> 3 == 1: s -= 15
 
+    # mobility (squares reachable by minor pieces, rooks and queens)
+    occ = board.occupied
+    mob = 0
+    x = wn
+    while x:
+        sq = (x & -x).bit_length() - 1
+        x &= x - 1
+        mob += 4 * (pc(chess.BB_KNIGHT_ATTACKS[sq] & ~wocc) - 4)
+    x = bn
+    while x:
+        sq = (x & -x).bit_length() - 1
+        x &= x - 1
+        mob -= 4 * (pc(chess.BB_KNIGHT_ATTACKS[sq] & ~bocc) - 4)
+    x = wb | wq
+    while x:
+        sq = (x & -x).bit_length() - 1
+        x &= x - 1
+        a = chess.BB_DIAG_ATTACKS[sq][chess.BB_DIAG_MASKS[sq] & occ]
+        if (1 << sq) & wb:
+            mob += 3 * (pc(a & ~wocc) - 6)
+        else:
+            mob += pc((a | chess.BB_RANK_ATTACKS[sq][chess.BB_RANK_MASKS[sq] & occ] | chess.BB_FILE_ATTACKS[sq][chess.BB_FILE_MASKS[sq] & occ]) & ~wocc) - 10
+    x = bb | bq
+    while x:
+        sq = (x & -x).bit_length() - 1
+        x &= x - 1
+        a = chess.BB_DIAG_ATTACKS[sq][chess.BB_DIAG_MASKS[sq] & occ]
+        if (1 << sq) & bb:
+            mob -= 3 * (pc(a & ~bocc) - 6)
+        else:
+            mob -= pc((a | chess.BB_RANK_ATTACKS[sq][chess.BB_RANK_MASKS[sq] & occ] | chess.BB_FILE_ATTACKS[sq][chess.BB_FILE_MASKS[sq] & occ]) & ~bocc) - 10
+    x = wr
+    while x:
+        sq = (x & -x).bit_length() - 1
+        x &= x - 1
+        mob += 2 * (pc((chess.BB_RANK_ATTACKS[sq][chess.BB_RANK_MASKS[sq] & occ] | chess.BB_FILE_ATTACKS[sq][chess.BB_FILE_MASKS[sq] & occ]) & ~wocc) - 7)
+    x = br
+    while x:
+        sq = (x & -x).bit_length() - 1
+        x &= x - 1
+        mob -= 2 * (pc((chess.BB_RANK_ATTACKS[sq][chess.BB_RANK_MASKS[sq] & occ] | chess.BB_FILE_ATTACKS[sq][chess.BB_FILE_MASKS[sq] & occ]) & ~bocc) - 7)
+    s += mob
+
     # kings
     wk, bk = board.king(chess.WHITE), board.king(chess.BLACK)
     if wk is not None and bk is not None:
@@ -264,12 +312,17 @@ class Searcher:
             depth += 1
         if depth <= 0:
             return self.qsearch(alpha, beta, ply)
-        if allow_null and depth >= 3 and not in_check and ply < MAX_PLY - 8:
-            own = b.occupied_co[b.turn]
-            if own & ~(b.pawns | b.kings):                # has pieces: avoids zugzwang errors
-                if evaluate(b) >= beta:
+        pv_node = beta - alpha > 1
+        static = None
+        if not in_check and not pv_node and abs(beta) < MATE - 1000:
+            static = evaluate(b)
+            if depth <= 3 and static - 120 * depth >= beta:       # reverse futility pruning
+                return static - 120 * depth
+            if allow_null and depth >= 3 and static >= beta and ply < MAX_PLY - 8:
+                own = b.occupied_co[b.turn]
+                if own & ~(b.pawns | b.kings):            # has pieces: avoids zugzwang errors
                     b.push(chess.Move.null())
-                    score = -self.negamax(depth - 3, -beta, -beta + 1, ply + 1, False)
+                    score = -self.negamax(depth - 3 - (depth >= 6), -beta, -beta + 1, ply + 1, False)
                     b.pop()
                     if score >= beta:
                         return beta
@@ -280,13 +333,16 @@ class Searcher:
         best = -INF
         for i, mv in enumerate(moves):
             quiet = not b.is_capture(mv) and not mv.promotion
+            if (i > 0 and quiet and depth <= 2 and static is not None and static + 150 * depth <= alpha
+                    and best > -MATE + 1000 and not b.gives_check(mv)):
+                continue                                          # futility pruning of quiet moves
             b.push(mv)
             if i == 0:
                 score = -self.negamax(depth - 1, -beta, -alpha, ply + 1)
             else:
                 red = 0
-                if depth >= 3 and i >= 4 and quiet and not in_check:
-                    red = 1 if i < 10 else 2
+                if depth >= 3 and i >= 3 and quiet and not in_check:
+                    red = min(LMR[min(depth, 63)][min(i, 63)], depth - 2)
                 score = -self.negamax(depth - 1 - red, -alpha - 1, -alpha, ply + 1)
                 if score > alpha and (red or score < beta):
                     score = -self.negamax(depth - 1, -beta, -alpha, ply + 1)
